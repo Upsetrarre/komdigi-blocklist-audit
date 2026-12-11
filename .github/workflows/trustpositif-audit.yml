@@ -1,0 +1,109 @@
+name: TrustPositif aggregate audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 2 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-and-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch source into temporary runner storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_URL="https://trustpositif.komdigi.go.id/assets/dns_zone/trustpositifkominfo"
+          curl --fail --location --silent --show-error \
+            --retry 2 --max-time 120 \
+            --dump-header /tmp/source-headers.txt \
+            "$SOURCE_URL" \
+            --output /tmp/trustpositif-zone.txt
+          echo "SOURCE_URL=$SOURCE_URL" >> "$GITHUB_ENV"
+
+      - name: Produce aggregate-only audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections
+          import datetime
+          import hashlib
+          import json
+          import pathlib
+          import re
+
+          data_path = pathlib.Path("/tmp/trustpositif-zone.txt")
+          headers_path = pathlib.Path("/tmp/source-headers.txt")
+          raw = data_path.read_bytes()
+          text = raw.decode("utf-8", errors="replace")
+
+          record_types = {"A", "AAAA", "CNAME", "TXT", "NS", "MX", "SOA", "PTR", "CAA", "SRV"}
+          owners = []
+          type_counts = collections.Counter()
+          ignored = 0
+          malformed = 0
+
+          for original in text.splitlines():
+              line = original.split(";", 1)[0].strip()
+              if not line or line.startswith("$"):
+                  ignored += 1
+                  continue
+              fields = line.split()
+              upper = [field.upper() for field in fields]
+              found_type = next((field for field in upper if field in record_types), None)
+              if not found_type:
+                  malformed += 1
+                  continue
+              type_counts[found_type] += 1
+              owner = fields[0].rstrip(".").lower()
+              if owner and re.fullmatch(r"[a-z0-9_*-]+(?:\.[a-z0-9_*-]+)*", owner):
+                  owners.append(owner)
+              else:
+                  malformed += 1
+
+          counts = collections.Counter(owners)
+          duplicate_excess = sum(n - 1 for n in counts.values() if n > 1)
+          headers = headers_path.read_text(errors="replace").splitlines()
+          metadata = {}
+          for line in headers:
+              if ":" in line:
+                  key, value = line.split(":", 1)
+                  key = key.strip().lower()
+                  if key in {"last-modified", "etag", "content-length", "content-type"}:
+                      metadata[key] = value.strip()
+
+          report = {
+              "retrieved_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "source_url": "https://trustpositif.komdigi.go.id/assets/dns_zone/trustpositifkominfo",
+              "bytes": len(raw),
+              "sha256": hashlib.sha256(raw).hexdigest(),
+              "lines_total": len(text.splitlines()),
+              "record_owner_entries": len(owners),
+              "unique_record_owners": len(counts),
+              "duplicate_excess_entries": duplicate_excess,
+              "ignored_blank_or_directive_lines": ignored,
+              "unclassified_or_malformed_lines": malformed,
+              "record_type_counts": dict(sorted(type_counts.items())),
+              "http_metadata": metadata,
+              "raw_domain_names_included": False
+          }
+
+          pathlib.Path("audit-summary.json").write_text(
+              json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8"
+          )
+          print(json.dumps(report, indent=2, ensure_ascii=False))
+          PY
+
+      - name: Upload sanitized audit summary only
+        uses: actions/upload-artifact@v4
+        with:
+          name: trustpositif-audit-summary
+          path: audit-summary.json
+          if-no-files-found: error
+          retention-days: 14
